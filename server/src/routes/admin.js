@@ -723,65 +723,93 @@ r.put("/categories/:id", async (req, res) => {
   res.json(upd[0]);
 });
 
-/** DELETE /admin/categories/:id — удалить категорию; при force=true удалить и её товары */
+/** DELETE /admin/categories/:id
+ *  force=true => жёстко удалить категорию, всё её поддерево,
+ *  все товары в этом поддереве и их файлы
+ */
 r.delete("/categories/:id", async (req, res) => {
   const id = Number(req.params.id);
-  const forceDeleteProducts =
-    String(req.query.force || "").toLowerCase() === "true";
+  const forceDelete = String(req.query.force || "").toLowerCase() === "true";
 
   const { rows: categoryRows } = await q(
-    `SELECT id, slug
+    `SELECT id, slug, path
      FROM categories
      WHERE id=$1`,
     [id],
   );
 
-  if (!categoryRows[0]) {
+  const category = categoryRows[0];
+  if (!category) {
     return res.status(404).json({ error: "NOT_FOUND" });
   }
 
-  const { rows: children } = await q(
-    "SELECT 1 FROM categories WHERE parent_id=$1 LIMIT 1",
-    [id],
+  // Вся ветка: сама категория + все потомки
+  const { rows: subtreeCategories } = await q(
+    `SELECT id, path
+     FROM categories
+     WHERE path = $1 OR path LIKE $1 || '/%'
+     ORDER BY length(path) DESC, id DESC`,
+    [category.path],
   );
 
-  if (children[0]) {
-    return res.status(400).json({ error: "HAS_CHILDREN" });
-  }
+  const categoryIds = subtreeCategories.map((c) => c.id);
 
+  // Все товары во всей ветке
   const { rows: products } = await q(
     `SELECT id, gallery, doc_url
      FROM products
-     WHERE category_id=$1
+     WHERE category_id = ANY($1::int[])
      ORDER BY id ASC`,
-    [id],
+    [categoryIds],
   );
 
-  if (products.length > 0 && !forceDeleteProducts) {
-    return res.status(400).json({
-      error: "HAS_PRODUCTS",
-      product_count: products.length,
-      requires_confirmation: true,
-    });
+  const directChildrenCount = Math.max(0, subtreeCategories.length - 1);
+
+  // Без force не даём удалять, если есть дети или товары
+  if (!forceDelete) {
+    if (directChildrenCount > 0) {
+      return res.status(400).json({
+        error: "HAS_CHILDREN",
+        child_count: directChildrenCount,
+        requires_confirmation: true,
+      });
+    }
+
+    if (products.length > 0) {
+      return res.status(400).json({
+        error: "HAS_PRODUCTS",
+        product_count: products.length,
+        requires_confirmation: true,
+      });
+    }
   }
 
+  // Удаляем товары во всей ветке
   if (products.length > 0) {
-    await q(`DELETE FROM products WHERE category_id=$1`, [id]);
+    await q(
+      `DELETE FROM products
+       WHERE category_id = ANY($1::int[])`,
+      [categoryIds],
+    );
   }
 
-  const { rowCount } = await q(`DELETE FROM categories WHERE id=$1`, [id]);
+  // Удаляем категории снизу вверх
+  const { rowCount: deletedCategories } = await q(
+    `DELETE FROM categories
+     WHERE id = ANY($1::int[])`,
+    [categoryIds],
+  );
 
-  if (!rowCount) {
-    return res.status(404).json({ error: "NOT_FOUND" });
-  }
-
+  // Чистим файлы товаров
   for (const product of products) {
     cleanupProductFiles(product);
   }
 
   res.json({
     ok: true,
+    deleted_categories: deletedCategories,
     deleted_products: products.length,
+    forced: forceDelete,
   });
 });
 
