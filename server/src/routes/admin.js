@@ -240,7 +240,7 @@ r.get("/products", async (req, res) => {
   const { q: qq, category_id, is_active } = req.query;
   const params = [];
   let sql =
-    "SELECT id, name, slug, sku, price, is_active, is_featured, category_id, primary_image_url, doc_url, created_at, updated_at FROM products WHERE 1=1";
+    "SELECT id, name, slug, sku, price, is_active, is_featured, category_id, primary_image_url, doc_url, docs, has_docs, created_at, updated_at FROM products WHERE 1=1";
   if (qq) {
     params.push(`%${qq}%`);
     sql += ` AND name ILIKE $${params.length}`;
@@ -340,12 +340,15 @@ r.put("/products/:id", async (req, res) => {
 r.patch("/products/:id/doc", async (req, res) => {
   const id = Number(req.params.id);
   const { doc_url = null, doc_meta = null } = req.body || {};
+  const docs = doc_url
+    ? [{ id: `legacy_${id}`, url: doc_url, ...(doc_meta || {}) }]
+    : [];
   const { rows } = await q(
-    `UPDATE products SET doc_url=$1, doc_meta=$2, has_docs = ($1 IS NOT NULL),
+    `UPDATE products SET doc_url=$1, doc_meta=$2, docs=$3, has_docs = ($1 IS NOT NULL),
                          updated_at=NOW()
-     WHERE id=$3
-     RETURNING id, doc_url, doc_meta, has_docs`,
-    [doc_url, doc_meta, id],
+     WHERE id=$4
+     RETURNING id, doc_url, doc_meta, docs, has_docs`,
+    [doc_url, doc_meta, JSON.stringify(docs), id],
   );
   if (!rows[0]) return res.status(404).json({ error: "NOT_FOUND" });
   res.json(rows[0]);
@@ -360,28 +363,24 @@ r.delete("/products/:id/doc", async (req, res) => {
   const id = Number(req.params.id);
   // достаём текущий URL, чтобы удалить файл
   const { rows: current } = await q(
-    `SELECT doc_url FROM products WHERE id=$1`,
+    `SELECT doc_url, docs FROM products WHERE id=$1`,
     [id],
   );
   if (!current[0]) return res.status(404).json({ error: "NOT_FOUND" });
 
   // чистим поля
   const { rows } = await q(
-    `UPDATE products SET doc_url=NULL, doc_meta=NULL, has_docs=false, updated_at=NOW()
+    `UPDATE products SET doc_url=NULL, doc_meta=NULL, docs='[]'::jsonb, has_docs=false, updated_at=NOW()
      WHERE id=$1
-     RETURNING id, doc_url, doc_meta, has_docs`,
+     RETURNING id, doc_url, doc_meta, docs, has_docs`,
     [id],
   );
 
   // пробуем удалить файл, если он локальный (/uploads/…)
-  const url = current[0].doc_url;
-  if (url && url.startsWith("/uploads/")) {
-    try {
-      const filePath = `/app${url}`;
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-    } catch (e) {
-      console.warn("Failed to delete doc file:", url, e);
-    }
+  const docs = Array.isArray(current[0].docs) ? current[0].docs : [];
+  for (const doc of docs) removeUploadedFileByUrl(doc?.url);
+  if (!docs.length) {
+    removeUploadedFileByUrl(current[0].doc_url);
   }
 
   res.json(rows[0]);
@@ -468,6 +467,11 @@ function cleanupProductFiles(product) {
     removeUploadedFileByUrl(image?.url);
   }
 
+  const docs = Array.isArray(product?.docs) ? product.docs : [];
+  for (const doc of docs) {
+    removeUploadedFileByUrl(doc?.url);
+  }
+  // doc_url is retained for older records and API clients.
   removeUploadedFileByUrl(product?.doc_url);
 
   try {
@@ -490,7 +494,7 @@ r.delete("/products/:id", async (req, res) => {
   const id = Number(req.params.id);
 
   const { rows: current } = await q(
-    `SELECT id, gallery, doc_url
+    `SELECT id, gallery, doc_url, docs
      FROM products
      WHERE id=$1`,
     [id],
@@ -509,7 +513,9 @@ r.delete("/products/:id", async (req, res) => {
     ok: true,
     deleted_product_id: id,
     deleted_images: Array.isArray(product.gallery) ? product.gallery.length : 0,
-    deleted_doc: Boolean(product.doc_url),
+    deleted_docs: Array.isArray(product.docs)
+      ? product.docs.length
+      : Number(Boolean(product.doc_url)),
   });
 });
 
@@ -872,7 +878,12 @@ r.post(
       "SELECT id, primary_image_url FROM products WHERE id=$1",
       [id],
     );
-    if (!prod[0]) return res.status(404).json({ error: "PRODUCT_NOT_FOUND" });
+    if (!prod[0]) {
+      try {
+        fs.unlinkSync(req.file.path);
+      } catch (_) {}
+      return res.status(404).json({ error: "PRODUCT_NOT_FOUND" });
+    }
 
     const rel = `/uploads/products/${id}/${req.file.filename}`;
     const url = `${rel}`;
@@ -980,7 +991,99 @@ r.delete("/products/:id/images/:imageId", async (req, res) => {
   res.json({ ok: true, primary_image_url: newPrimary });
 });
 
-/** ------------- PDF DOC for PRODUCT ------------- */
+/** ------------- PDF DOCUMENTS for PRODUCT ------------- */
+/** GET /admin/products/:id/docs — list attached PDF documents */
+r.get("/products/:id/docs", async (req, res) => {
+  const id = Number(req.params.id);
+  const { rows } = await q(
+    "SELECT id, docs, has_docs FROM products WHERE id=$1",
+    [id],
+  );
+  if (!rows[0]) return res.status(404).json({ error: "PRODUCT_NOT_FOUND" });
+  res.json({ product_id: rows[0].id, docs: rows[0].docs || [], has_docs: rows[0].has_docs });
+});
+
+/**
+ * POST /admin/products/:id/docs — append one or more PDFs.
+ * Accepts either file (one file) or files (up to 20 files).
+ */
+r.post(
+  "/products/:id/docs",
+  uploadToProduct().fields([
+    { name: "file", maxCount: 1 },
+    { name: "files", maxCount: 20 },
+  ]),
+  async (req, res) => {
+    const id = Number(req.params.id);
+    const files = Object.values(req.files || {}).flat();
+    if (!files.length) return res.status(400).json({ error: "FILE_REQUIRED" });
+
+    const invalid = files.find(
+      (file) =>
+        file.mimetype !== "application/pdf" &&
+        !file.originalname.toLowerCase().endsWith(".pdf"),
+    );
+    if (invalid) {
+      for (const file of files) removeUploadedFileByUrl(`/uploads/products/${id}/${file.filename}`);
+      return res.status(400).json({ error: "PDF_REQUIRED" });
+    }
+
+    const { rows: productRows } = await q(
+      "SELECT id, docs FROM products WHERE id=$1",
+      [id],
+    );
+    if (!productRows[0]) {
+      for (const file of files) removeUploadedFileByUrl(`/uploads/products/${id}/${file.filename}`);
+      return res.status(404).json({ error: "PRODUCT_NOT_FOUND" });
+    }
+
+    const newDocs = files.map((file) => ({
+      id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+      url: `/uploads/products/${id}/${file.filename}`,
+      filename: file.originalname,
+      mime: file.mimetype,
+      size: file.size,
+    }));
+    const allDocs = [...(productRows[0].docs || []), ...newDocs];
+    const primary = allDocs[0];
+    const { rows } = await q(
+      `UPDATE products
+       SET docs=$1, doc_url=$2, doc_meta=$3, has_docs=TRUE, updated_at=NOW()
+       WHERE id=$4
+       RETURNING id, docs, doc_url, doc_meta, has_docs`,
+      [JSON.stringify(allDocs), primary.url, primary, id],
+    );
+    res.status(201).json(rows[0]);
+  },
+);
+
+/** DELETE /admin/products/:id/docs/:docId — remove one PDF */
+r.delete("/products/:id/docs/:docId", async (req, res) => {
+  const id = Number(req.params.id);
+  const { rows: current } = await q(
+    "SELECT docs FROM products WHERE id=$1",
+    [id],
+  );
+  if (!current[0]) return res.status(404).json({ error: "PRODUCT_NOT_FOUND" });
+
+  const docs = current[0].docs || [];
+  const removed = docs.find((doc) => doc.id === req.params.docId);
+  if (!removed) return res.status(404).json({ error: "DOC_NOT_FOUND" });
+
+  const remaining = docs.filter((doc) => doc.id !== req.params.docId);
+  const primary = remaining[0] || null;
+  const { rows } = await q(
+    `UPDATE products
+     SET docs=$1, doc_url=$2, doc_meta=$3, has_docs=$4, updated_at=NOW()
+     WHERE id=$5
+     RETURNING id, docs, doc_url, doc_meta, has_docs`,
+    [JSON.stringify(remaining), primary?.url || null, primary, remaining.length > 0, id],
+  );
+  removeUploadedFileByUrl(removed.url);
+  res.json(rows[0]);
+});
+
+/** ------------- LEGACY SINGLE PDF API ------------- */
 /** POST /admin/products/:id/doc (multipart) — upload and set doc */
 /**
  * curl -X POST http://localhost:8000/admin/products/1/doc \
@@ -1007,25 +1110,33 @@ r.post(
       return res.status(400).json({ error: "PDF_REQUIRED" });
     }
 
-    // ensure product exists
-    const { rows: prod } = await q("SELECT id FROM products WHERE id=$1", [id]);
+    // The legacy route preserves its replacement semantics: one uploaded file
+    // replaces the document list. New clients should use /docs to append files.
+    const { rows: prod } = await q(
+      "SELECT id, docs, doc_url FROM products WHERE id=$1",
+      [id],
+    );
     if (!prod[0]) return res.status(404).json({ error: "PRODUCT_NOT_FOUND" });
 
     const rel = `/uploads/products/${id}/${req.file.filename}`;
     const url = `${rel}`;
 
     const meta = {
+      id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+      url,
       filename: req.file.originalname,
       mime: req.file.mimetype,
       size: req.file.size,
     };
 
     const { rows } = await q(
-      `UPDATE products SET doc_url=$1, doc_meta=$2, has_docs = TRUE, updated_at=NOW()
-     WHERE id=$3
-     RETURNING id, doc_url, doc_meta, has_docs`,
-      [url, meta, id],
+      `UPDATE products SET doc_url=$1, doc_meta=$2, docs=$3, has_docs = TRUE, updated_at=NOW()
+     WHERE id=$4
+     RETURNING id, doc_url, doc_meta, docs, has_docs`,
+      [url, meta, JSON.stringify([meta]), id],
     );
+    for (const doc of prod[0].docs || []) removeUploadedFileByUrl(doc?.url);
+    if (!prod[0].docs?.length) removeUploadedFileByUrl(prod[0].doc_url);
     res.status(201).json(rows[0]);
   },
 );
